@@ -38,8 +38,8 @@ class Args:
     #################################################################################################################
     # Model server parameters
     #################################################################################################################
-    host: str = "0.0.0.0"
-    port: int = 8000
+    host: str = "127.0.0.1"
+    port: int = 8002
     resize_size: int = 224
     replan_steps: int = 5
 
@@ -47,7 +47,7 @@ class Args:
     # LIBERO environment-specific parameters
     #################################################################################################################
     task_suite_name: str = (
-        "libero_goal"  # Task suite. Options: libero_spatial, libero_object, libero_goal, libero_10, libero_90
+        "libero_object"  # Task suite. Options: libero_spatial, libero_object, libero_goal, libero_10, libero_90
     )
     num_steps_wait: int = 10  # Number of steps to wait for objects to stabilize i n sim
     num_trials_per_task: int = 1  # Number of rollouts per task
@@ -57,11 +57,11 @@ class Args:
     #################################################################################################################
     video_out_path: str = f"data/{task_suite_name}/{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"  # Path to save videos
     resume: bool = False  # If True, automatically find and resume from the latest folder for this task suite
-    replay_mode: bool = False  # If True, save successful episodes to HDF5
-    get_each_seg: bool = False  # If True, save segmentation for each object separately (robot + objects in task description)
-    max_retries: int = 20  # Maximum number of retries for failed tasks in replay_mode (0 = no retries)
+    replay_mode: bool = True  # If True, save successful episodes to HDF5
+    get_each_seg: bool = True  # Deprecated: segmentation is always saved (masked RGB + per-object masks)
+    max_retries: int = 10  # Maximum number of retries for failed tasks in replay_mode (0 = no retries)
     seed: int = 7  # Random Seed (for reproducibility)
-    parallel_workers: int = 8  # Number of parallel workers for evaluation (use >1 for multiprocessing)
+    parallel_workers: int = 16  # Number of parallel workers for evaluation (use >1 for multiprocessing)
 
 
 def eval_libero(args: Args) -> None:
@@ -69,6 +69,10 @@ def eval_libero(args: Args) -> None:
         raise ValueError("parallel_workers must be >= 1")
     if args.parallel_workers > 1:
         mp.set_start_method("spawn", force=True)
+        # Increase handshake timeout to prevent TimeoutError during multiprocessing
+        # Default is 20 seconds, increase to 120 seconds for slow worker initialization
+        import multiprocessing.connection
+        multiprocessing.connection._DEFAULT_TIMEOUT = 120.0
 
     skip_categories: List[str] = [
         # "Background Textures",
@@ -162,8 +166,6 @@ def eval_libero(args: Args) -> None:
         pending_tasks.append(task_id)
 
     progress_bar = tqdm.tqdm(total=len(pending_tasks), desc="Evaluating tasks")
-    with open("tools/libero_goal_language_mapping.json", "r") as f:
-        language_mapping = json.load(f)
 
     def _handle_result(res: dict):
         nonlocal total_episodes, total_successes
@@ -192,12 +194,20 @@ def eval_libero(args: Args) -> None:
                 async_results = [
                     pool.apply_async(
                         run_single_task,
-                        (task_id, args, task_to_category, language_mapping, max_steps),
+                        (task_id, args, task_to_category, args.task_suite_name, max_steps),
                     )
                     for task_id in batch
                 ]
                 for ar in async_results:
-                    res = ar.get()
+                    # Use timeout to prevent hanging, but set it long enough for slow initialization
+                    # 300 seconds (5 minutes) should be enough for worker initialization
+                    try:
+                        res = ar.get(timeout=600)
+                    except TimeoutError as e:
+                        logging.error(f"Worker task timed out after 300 seconds: {e}")
+                        logging.error("This may indicate that worker processes are taking too long to initialize.")
+                        logging.error("Try reducing parallel_workers or check system resources (memory, GPU, etc.)")
+                        raise
                     task_id = res["task_id"]
                     _handle_result(res)
                     # Track worker HDF5 files for merging
@@ -219,7 +229,7 @@ def eval_libero(args: Args) -> None:
     else:
         while pending_tasks:
             task_id = pending_tasks.popleft()
-            res = run_single_task(task_id, args, task_to_category, language_mapping, max_steps)
+            res = run_single_task(task_id, args, task_to_category, args.task_suite_name, max_steps)
             _handle_result(res)
             
             # Handle retries for failed tasks in replay_mode

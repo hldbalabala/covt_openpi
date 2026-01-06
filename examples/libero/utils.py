@@ -217,30 +217,32 @@ def save_replay_episode(
     images: List[np.ndarray],
     wrist_images: List[np.ndarray],
     img_segs: Union[List[np.ndarray], List[Dict[str, np.ndarray]]],
+    seg_with_img: List[np.ndarray],
     states: List[np.ndarray],
     actions: List[np.ndarray],
     task_description: str,
+    task_description_new: str,
     task_id: int,
     episode_idx: int,
 ):
     """Save replay episode data to HDF5 file.
     
     Args:
-        img_segs: List of segmentation images. Can be:
-            - List[np.ndarray]: Single segmentation per frame (normal mode)
-            - List[Dict[str, np.ndarray]]: Multiple segmentations per frame (get_each_seg mode)
-                Dictionary keys are object names (e.g., "robot", "cabinet"), values are seg images.
+        img_segs: List of per-frame per-object masks (usually List[Dict[str, np.ndarray]]).
+            Keys are object names (e.g., "robot", "cabinet"), values are (H, W) uint8 masks resized to args.resize_size.
+        seg_with_img: List of agentview RGB frames after applying segmentation-of-interest mask.
     """
     group = h5_file.create_group(group_name)
     group.attrs["task_id"] = task_id
     group.attrs["task_description"] = task_description
+    group.attrs["task_description_new"] = task_description_new
     group.attrs["episode_idx"] = episode_idx
     group.create_dataset("images", data=np.stack(images), compression="gzip")
     group.create_dataset("wrist_images", data=np.stack(wrist_images), compression="gzip")
+    group.create_dataset("seg_with_img", data=np.stack(seg_with_img), compression="gzip")
     
-    # Handle img_segs: can be List[np.ndarray] or List[Dict[str, np.ndarray]]
+    # Handle img_segs: per-object masks stored as datasets
     if img_segs and isinstance(img_segs[0], dict):
-        # get_each_seg mode: save each object's segmentation separately
         img_seg_group = group.create_group("img_segs")
         # Get all unique object names across all frames
         all_obj_names = set()

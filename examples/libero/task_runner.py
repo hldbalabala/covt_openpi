@@ -37,25 +37,76 @@ from examples.libero.utils import (
     write_debug_video,
 )
 
+# Module-level cache for WebSocket clients per process
+# In spawn mode, each worker process has its own module copy, so this is process-local
+_websocket_client_cache: Dict[str, _websocket_client_policy.WebsocketClientPolicy] = {}
+
+
+def get_or_create_websocket_client(host: str, port: int) -> _websocket_client_policy.WebsocketClientPolicy:
+    """Get or create a WebSocket client for the current process.
+    
+    This ensures each worker process only creates one WebSocket connection,
+    which is reused across multiple tasks.
+    """
+    cache_key = f"{host}:{port}"
+    if cache_key not in _websocket_client_cache:
+        logging.info(f"[Worker {mp.current_process().name}] Creating new WebSocket client for {cache_key}")
+        _websocket_client_cache[cache_key] = _websocket_client_policy.WebsocketClientPolicy(host, port)
+    return _websocket_client_cache[cache_key]
+
 
 def run_single_task(
     task_id: int,
     args,
     task_to_category: Dict[int, str],
-    language_mapping: Dict[str, str],
+    task_suite_name: str,
     max_steps: int,
 ) -> dict:
     """Run evaluation for a single task. Returns per-task statistics."""
+    # If multiple GPUs are available, try to distribute workers evenly across them.
+    # We rely on CUDA_VISIBLE_DEVICES (e.g. "0,1,2,3") being set by the user.
+    # Each SpawnPoolWorker-N process will select a GPU in round‑robin fashion.
+    visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if visible_devices:
+        gpu_ids = [d.strip() for d in visible_devices.split(",") if d.strip()]
+        if gpu_ids:
+            process_name = mp.current_process().name
+            try:
+                worker_idx = int(process_name.split("-")[-1]) - 1
+            except (ValueError, IndexError):
+                worker_idx = 0
+            gpu_id = gpu_ids[worker_idx % len(gpu_ids)]
+            # Limit this worker to a single GPU
+            os.environ["CUDA_VISIBLE_DEVICES"] = gpu_id
+            # Also set EGL device hint for MuJoCo / EGL backends if used
+            os.environ.setdefault("EGL_DEVICE_ID", gpu_id)
+            logging.info(
+                f"[Worker {process_name}] Using GPU {gpu_id} from CUDA_VISIBLE_DEVICES={visible_devices}"
+            )
+
+    # Load language mapping and action mapping based on task_suite_name
+    language_mapping_path = project_root / "tools" / f"{task_suite_name}_language_mapping.json"
+    action_mapping_path = project_root / "tools" / f"{task_suite_name}_action_mapping.json"
+    
+    with open(language_mapping_path, "r") as f:
+        language_mapping = json.load(f)
+    with open(action_mapping_path, "r") as f:
+        action_mapping = json.load(f)
+
     benchmark_dict = benchmark.get_benchmark_dict()
     task_suite = benchmark_dict[args.task_suite_name]()
     task = task_suite.get_task(task_id)
-    initial_states = task_suite.get_task_init_states(task_id)
+    # initial_states = task_suite.get_task_init_states(task_id)
 
     task_description = task.language
     task_description_new = language_mapping.get(task_description, task_description)
-    with open("tools/libero_goal_action_mapping.json", "r") as f:
-        action_mapping = json.load(f)
-    task_description_new = action_mapping.get(task_description_new, task_description_new)
+    for key, value in action_mapping.items():
+        if key in task_description_new:
+            task_description_new = value
+            break
+    else:
+        raise ValueError(f"Action mapping not found for task description: {task_description_new}")
+    # task_description_new = action_mapping.get(task_description_new, task_description_new)
 
     env, _ = get_libero_env(task, LIBERO_ENV_RESOLUTION, args.seed)
 
@@ -66,7 +117,6 @@ def run_single_task(
     category_updates = collections.defaultdict(lambda: {'successes': 0, 'total': 0})
 
     stats_file_path = pathlib.Path(args.video_out_path) / "category_statistics.txt"
-    success_actions_path = pathlib.Path(args.video_out_path) / "successful_actions.jsonl"
 
     # Initialize HDF5 / replay (per process to avoid sharing)
     # Each worker uses its own HDF5 file when parallel_workers > 1
@@ -89,7 +139,8 @@ def run_single_task(
         h5_file = h5py.File(worker_hdf5_path, "a")
         logging.info(f"[Worker {mp.current_process().name}] 重放模式已启用: HDF5文件={worker_hdf5_path}, 视频目录={replay_video_dir}")
 
-    client = _websocket_client_policy.WebsocketClientPolicy(args.host, args.port)
+    # Reuse WebSocket client per worker process instead of creating a new one per task
+    client = get_or_create_websocket_client(args.host, args.port)
 
     for episode_idx in range(args.num_trials_per_task):
         logging.info(f"[Worker {mp.current_process().name}] Task {task_id}: {task_description}")
@@ -108,179 +159,148 @@ def run_single_task(
 
         images: List[np.ndarray] = []
         wrist_images: List[np.ndarray] = []
-        img_segs: List[np.ndarray] = []  # Will be List[Dict[str, np.ndarray]] in get_each_seg mode
+        img_segs: List[np.ndarray] = []  # List[Dict[str, np.ndarray]]: per-object masks
+        seg_with_img: List[np.ndarray] = []  # Agentview RGB after applying segmentation mask
         states: List[np.ndarray] = []
         debug_frames: List[np.ndarray] = []
 
         while t < max_steps + args.num_steps_wait:
-            try:
-                if t < args.num_steps_wait:
-                    obs, reward, done, info = env.step(LIBERO_DUMMY_ACTION)
-                    if t % 3 == 0:
-                        del obs
-                        obs = None
-                    t += 1
-                    continue
+            if t < args.num_steps_wait:
+                obs, reward, done, info = env.step(LIBERO_DUMMY_ACTION)
+                if t % 3 == 0:
+                    del obs
+                    obs = None
+                t += 1
+                continue
 
-                if obs is None:
-                    obs, reward, done, info = env.step(LIBERO_DUMMY_ACTION)
+            if obs is None:
+                obs, reward, done, info = env.step(LIBERO_DUMMY_ACTION)
 
-                agentview = obs["agentview_image"][::-1, ::-1]
-                wristview = obs["robot0_eye_in_hand_image"][::-1, ::-1]
+            agentview = obs["agentview_image"][::-1, ::-1]
+            wristview = obs["robot0_eye_in_hand_image"][::-1, ::-1]
 
-                if args.replay_mode and hasattr(env, "get_segmentation_of_interest"):
+            if args.replay_mode and hasattr(env, "get_segmentation_of_interest"):
+                agentview_mask = env.get_segmentation_of_interest(obs["agentview_segmentation_instance"])
+                agentview_mask = agentview_mask[::-1, ::-1]
+                agentview_seg = (agentview * agentview_mask).astype(agentview.dtype)
+            else:
+                agentview_seg = agentview.copy()
+
+            img = image_tools.convert_to_uint8(
+                image_tools.resize_with_pad(agentview, args.resize_size, args.resize_size)
+            )
+            wrist_img = image_tools.convert_to_uint8(
+                image_tools.resize_with_pad(wristview, args.resize_size, args.resize_size)
+            )
+            del agentview, wristview
+
+            replay_images.append(img.copy())
+
+            if not action_plan:
+                element = {
+                    "observation/image": img,
+                    "observation/wrist_image": wrist_img,
+                    "observation/state": np.concatenate(
+                        (
+                            obs["robot0_eef_pos"],
+                            quat2axisangle(obs["robot0_eef_quat"]),
+                            obs["robot0_gripper_qpos"],
+                        )
+                    ),
+                    "prompt": str(task_description_new),
+                }
+                # print("element['observation/state']: ", element["observation/state"])
+
+                action_chunk = client.infer(element)["actions"]
+                assert (
+                    len(action_chunk) >= args.replan_steps
+                ), f"We want to replan every {args.replan_steps} steps, but policy only predicts {len(action_chunk)} steps."
+                action_plan.extend(action_chunk[: args.replan_steps])
+                del element, action_chunk
+
+            action = action_plan.popleft()
+            action_list = action.tolist()
+            executed_actions.append(action_list)
+
+            obs, reward, done, info = env.step(action_list)
+
+            if args.replay_mode:
+                input_obj_list = ["robot", "cabinet", "bowl", "plate", "stove", "cream cheese", "rack", "wine bottle",
+                    "alphabet soup", "bbq sauce", "butter", "chocolate pudding", "ketchup", "milk", "orange juice", "salad dressing", "tomato sauce", "basket"]
+                agentview_post = obs["agentview_image"][::-1, ::-1]
+                wristview_post = obs["robot0_eye_in_hand_image"][::-1, ::-1]
+                
+                # Always collect both masked RGB (original behavior) and per-object masks
+                img_seg_dict = {}
+
+                # Masked RGB using segmentation of interest
+                if hasattr(env, "get_segmentation_of_interest"):
                     agentview_mask = env.get_segmentation_of_interest(obs["agentview_segmentation_instance"])
                     agentview_mask = agentview_mask[::-1, ::-1]
-                    agentview_seg = (agentview * agentview_mask).astype(agentview.dtype)
-                    wristview_mask = env.get_segmentation_of_interest(obs["robot0_eye_in_hand_segmentation_instance"])
-                    wristview_mask = wristview_mask[::-1, ::-1]
-                    wristview_seg = (wristview * wristview_mask).astype(wristview.dtype)
+                    agentview_seg = (agentview_post * agentview_mask).astype(agentview_post.dtype)
                 else:
-                    agentview_seg = agentview.copy()
-                    wristview_seg = wristview.copy()
+                    agentview_seg = agentview_post.copy()
 
-                img = image_tools.convert_to_uint8(
-                    image_tools.resize_with_pad(agentview, args.resize_size, args.resize_size)
+                seg_with_img_processed = image_tools.convert_to_uint8(
+                    image_tools.resize_with_pad(agentview_seg, args.resize_size, args.resize_size)
                 )
-                wrist_img = image_tools.convert_to_uint8(
-                    image_tools.resize_with_pad(wristview, args.resize_size, args.resize_size)
+                seg_with_img.append(seg_with_img_processed)
+
+                # Per-object masks (robot + objects mentioned in task description)
+                robot_agentview_seg = env.get_segmentation_input_obj(obs["agentview_segmentation_instance"], "robot")
+                robot_agentview_seg = robot_agentview_seg[::-1, ::-1]
+                robot_agentview_seg = np.squeeze(robot_agentview_seg)
+                robot_mask_uint8 = robot_agentview_seg.astype(np.uint8)
+                robot_seg_processed = image_tools.resize_with_pad(robot_mask_uint8, args.resize_size, args.resize_size)
+                robot_seg_processed = np.squeeze(robot_seg_processed)
+                img_seg_dict["robot"] = robot_seg_processed.astype(np.uint8)
+
+                for obj in input_obj_list:
+                    if obj != "robot" and obj in task_description_new:
+                        # print("obj: ", obj)
+                        obj_agentview_seg = env.get_segmentation_input_obj(obs["agentview_segmentation_instance"], obj)
+                        obj_agentview_seg = obj_agentview_seg[::-1, ::-1]
+                        obj_agentview_seg = np.squeeze(obj_agentview_seg)
+                        obj_mask_uint8 = obj_agentview_seg.astype(np.uint8)
+                        obj_seg_processed = image_tools.resize_with_pad(obj_mask_uint8, args.resize_size, args.resize_size)
+                        obj_seg_processed = np.squeeze(obj_seg_processed)
+                        img_seg_dict[obj] = obj_seg_processed.astype(np.uint8)
+
+                img_segs.append(img_seg_dict)
+
+                img_post = image_tools.convert_to_uint8(
+                    image_tools.resize_with_pad(agentview_post, args.resize_size, args.resize_size)
                 )
-                del agentview, wristview
+                wrist_img_post = image_tools.convert_to_uint8(
+                    image_tools.resize_with_pad(wristview_post, args.resize_size, args.resize_size)
+                )
+                
+                # For debug video, include masked RGB + per-object masks + raw views
+                seg_images = []
+                seg_images.append(seg_with_img_processed)
+                for obj_name in sorted(img_seg_dict.keys()):
+                    seg_mask = img_seg_dict[obj_name]  # Already resized, uint8 (0/1)
+                    seg_mask_255 = (seg_mask * 255).astype(np.uint8)
+                    seg_img = np.repeat(seg_mask_255[..., np.newaxis], 3, axis=-1)
+                    seg_images.append(seg_img)
+                combined = np.concatenate(seg_images + [img_post, wrist_img_post], axis=1)
+                
+                state = stack_state(obs)
 
-                replay_images.append(img.copy())
+                images.append(img_post.copy())
+                wrist_images.append(wrist_img_post.copy())
+                states.append(state.astype(np.float32))
+                debug_frames.append(combined)
 
-                if not action_plan:
-                    element = {
-                        "observation/image": img,
-                        "observation/wrist_image": wrist_img,
-                        "observation/state": np.concatenate(
-                            (
-                                obs["robot0_eef_pos"],
-                                quat2axisangle(obs["robot0_eef_quat"]),
-                                obs["robot0_gripper_qpos"],
-                            )
-                        ),
-                        "prompt": str(task_description_new),
-                    }
+                del agentview_post, wristview_post
+                del agentview_seg
 
-                    action_chunk = client.infer(element)["actions"]
-                    assert (
-                        len(action_chunk) >= args.replan_steps
-                    ), f"We want to replan every {args.replan_steps} steps, but policy only predicts {len(action_chunk)} steps."
-                    action_plan.extend(action_chunk[: args.replan_steps])
-                    del element, action_chunk
-
-                action = action_plan.popleft()
-                action_list = action.tolist()
-                executed_actions.append(action_list)
-
-                obs, reward, done, info = env.step(action_list)
-
-                if args.replay_mode:
-                    input_obj_list = ["robot", "cabinet", "bowl", "plate", "stove", "cream cheese", "rack", "wine bottle"]
-                    agentview_post = obs["agentview_image"][::-1, ::-1]
-                    wristview_post = obs["robot0_eye_in_hand_image"][::-1, ::-1]
-                    
-                    if args.get_each_seg:
-                        # In get_each_seg mode, save segmentation for each object separately
-                        img_seg_dict = {}
-                        obj_seg_raw = {}  # Store raw segmentation for debug video
-                        
-                        # Always save robot segmentation
-                        robot_agentview_seg = env.get_segmentation_input_obj(obs["agentview_segmentation_instance"], "robot")
-                        robot_agentview_seg = robot_agentview_seg[::-1, ::-1]
-                        robot_seg = (agentview_post * robot_agentview_seg).astype(agentview_post.dtype)
-                        robot_seg_processed = image_tools.convert_to_uint8(
-                            image_tools.resize_with_pad(robot_seg, args.resize_size, args.resize_size)
-                        )
-                        img_seg_dict["robot"] = robot_seg_processed
-                        obj_seg_raw["robot"] = robot_seg
-                        
-                        # Save segmentation for objects that appear in task description
-                        for obj in input_obj_list:
-                            if obj != "robot" and obj in task_description_new:
-                                obj_agentview_seg = env.get_segmentation_input_obj(obs["agentview_segmentation_instance"], obj)
-                                obj_agentview_seg = obj_agentview_seg[::-1, ::-1]
-                                obj_seg = (agentview_post * obj_agentview_seg).astype(agentview_post.dtype)
-                                obj_seg_processed = image_tools.convert_to_uint8(
-                                    image_tools.resize_with_pad(obj_seg, args.resize_size, args.resize_size)
-                                )
-                                img_seg_dict[obj] = obj_seg_processed
-                                obj_seg_raw[obj] = obj_seg
-                        
-                        img_segs.append(img_seg_dict)
-                        
-                        # For debug video, use the last object in input_obj_list that appears in task_description_new
-                        debug_obj_seg = None
-                        for obj in reversed(input_obj_list):
-                            if obj != "robot" and obj in task_description_new and obj in obj_seg_raw:
-                                debug_obj_seg = obj_seg_raw[obj]
-                                break
-                        
-                        # If no matching object found, fall back to robot segmentation
-                        if debug_obj_seg is None:
-                            agentview_seg = robot_seg
-                        else:
-                            agentview_seg = debug_obj_seg
-                        
-                        wristview_seg = wristview_post.copy()  # Use original wrist view for debug
-                    else:
-                        # Original behavior: use segmentation of interest
-                        if hasattr(env, "get_segmentation_of_interest"):
-                            agentview_mask = env.get_segmentation_of_interest(obs["agentview_segmentation_instance"])
-                            agentview_mask = agentview_mask[::-1, ::-1]
-                            agentview_seg = (agentview_post * agentview_mask).astype(agentview_post.dtype)
-                            wristview_mask = env.get_segmentation_of_interest(obs["robot0_eye_in_hand_segmentation_instance"])
-                            wristview_mask = wristview_mask[::-1, ::-1]
-                            wristview_seg = (wristview_post * wristview_mask).astype(wristview_post.dtype)
-                        else:
-                            agentview_seg = agentview_post.copy()
-                            wristview_seg = wristview_post.copy()
-                        
-                        img_seg = image_tools.convert_to_uint8(
-                            image_tools.resize_with_pad(agentview_seg, args.resize_size, args.resize_size)
-                        )
-                        img_segs.append(img_seg)
-
-                    img_post = image_tools.convert_to_uint8(
-                        image_tools.resize_with_pad(agentview_post, args.resize_size, args.resize_size)
-                    )
-                    wrist_img_post = image_tools.convert_to_uint8(
-                        image_tools.resize_with_pad(wristview_post, args.resize_size, args.resize_size)
-                    )
-                    
-                    if not args.get_each_seg:
-                        wrist_img_seg = image_tools.convert_to_uint8(
-                            image_tools.resize_with_pad(wristview_seg, args.resize_size, args.resize_size)
-                        )
-                        combined = np.concatenate((img_seg, img_post, wrist_img_seg, wrist_img_post), axis=1)
-                    else:
-                        # For debug video in get_each_seg mode, use the selected object segmentation
-                        debug_seg_img = image_tools.convert_to_uint8(
-                            image_tools.resize_with_pad(agentview_seg, args.resize_size, args.resize_size)
-                        )
-                        combined = np.concatenate((debug_seg_img, img_post, wrist_img_post, wrist_img_post), axis=1)
-                    
-                    state = stack_state(obs)
-
-                    images.append(img_post.copy())
-                    wrist_images.append(wrist_img_post.copy())
-                    states.append(state.astype(np.float32))
-                    debug_frames.append(combined)
-
-                    del agentview_post, wristview_post
-                    if not args.get_each_seg:
-                        del agentview_seg, wristview_seg
-
-                if done:
-                    task_successes += 1
-                    total_successes += 1
-                    break
-                t += 1
-
-            except Exception as e:
-                logging.error(f"[Worker {mp.current_process().name}] Caught exception: {e}")
+            if done:
+                task_successes += 1
+                total_successes += 1
                 break
+            t += 1
+
 
         if task_id in task_to_category:
             category = task_to_category[task_id]
@@ -288,16 +308,18 @@ def run_single_task(
             if done:
                 category_updates[category]['successes'] += 1
 
-        suffix = "success" if done else "failure"
-        safe_filename = create_safe_filename(task_description, task_id, episode_idx, suffix)
-        video_path = pathlib.Path(args.video_out_path) / "origin_videos" / safe_filename
-        video_path.parent.mkdir(parents=True, exist_ok=True)
-        with imageio.get_writer(video_path, fps=10) as writer:
-            for img_frame in replay_images:
-                if isinstance(img_frame, np.ndarray):
-                    writer.append_data(img_frame)
-                else:
-                    writer.append_data(np.asarray(img_frame))
+        # Only write origin_videos when不在 replay_mode 下，避免重复存储
+        if not args.replay_mode:
+            suffix = "success" if done else "failure"
+            safe_filename = create_safe_filename(task_description, task_id, episode_idx, suffix)
+            video_path = pathlib.Path(args.video_out_path) / "origin_videos" / safe_filename
+            video_path.parent.mkdir(parents=True, exist_ok=True)
+            with imageio.get_writer(video_path, fps=10) as writer:
+                for img_frame in replay_images:
+                    if isinstance(img_frame, np.ndarray):
+                        writer.append_data(img_frame)
+                    else:
+                        writer.append_data(np.asarray(img_frame))
 
         del replay_images
         replay_images = None
@@ -310,8 +332,10 @@ def run_single_task(
                 images,
                 wrist_images,
                 img_segs,
+                seg_with_img,
                 states,
                 [np.asarray(action, dtype=np.float32) for action in executed_actions],
+                task_description,
                 task_description_new,
                 task_id,
                 episode_idx,
@@ -321,22 +345,6 @@ def run_single_task(
             video_path = replay_video_dir / safe_name.replace(".mp4", "_concat.mp4")
             write_debug_video(video_path, debug_frames)
             logging.info("[Worker %s] 成功episode数据已保存: HDF5组=%s, 视频=%s", mp.current_process().name, group_name, video_path)
-
-            log_entry = {
-                "task_id": task_id,
-                "episode_idx": episode_idx,
-                "task_description": task_description,
-                "actions": executed_actions,
-            }
-            # Use process-specific jsonl file when parallel_workers > 1
-            if args.parallel_workers > 1:
-                process_name = mp.current_process().name
-                worker_id = process_name.split("-")[-1] if "-" in process_name else "0"
-                worker_actions_path = pathlib.Path(args.video_out_path) / f"successful_actions_worker{worker_id}.jsonl"
-            else:
-                worker_actions_path = success_actions_path
-            with open(worker_actions_path, 'a', encoding='utf-8') as log_file:
-                log_file.write(json.dumps(log_entry, ensure_ascii=False) + "\n")
         elif args.replay_mode:
             logging.debug("[Worker %s] Episode失败，丢弃收集的数据: task_id=%s episode=%s", mp.current_process().name, task_id, episode_idx)
 
@@ -353,6 +361,7 @@ def run_single_task(
             images.clear()
             wrist_images.clear()
             img_segs.clear()
+            seg_with_img.clear()
             states.clear()
             debug_frames.clear()
 

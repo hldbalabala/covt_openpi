@@ -47,9 +47,12 @@ class Args:
     default_prompt: str | None = None
 
     # Port to serve the policy on.
-    port: int = 8000
+    port: int = 8002
     # Record the policy's behavior for debugging.
     record: bool = False
+
+    # GPU index to use. For JAX, sets CUDA_VISIBLE_DEVICES before startup.
+    gpu: int | None = 1
 
     # Specifies how to load the policy. If not provided, the default policy for the environment will be used.
     policy: Checkpoint | Default = dataclasses.field(default_factory=Default)
@@ -72,7 +75,7 @@ DEFAULT_CHECKPOINT: dict[EnvMode, Checkpoint] = {
     EnvMode.LIBERO: Checkpoint(
         config="pi05_libero_plus",
         # dir="/home/ubuntu/Desktop/hld/openpi/checkpoints/pi05_layout",
-        dir="/home/ubuntu/Desktop/hld/openpi/checkpoints/155000",
+        dir="/storages/hld_data/covt_vla/openpi_libero_plus/ckpt/libero_plus_95000/95000",
     ),
 }
 
@@ -111,7 +114,7 @@ def main(args: Args) -> None:
 
     server = websocket_policy_server.WebsocketPolicyServer(
         policy=policy,
-        host="0.0.0.0",
+        host="127.0.0.1",
         port=args.port,
         metadata=policy_metadata,
     )

@@ -16,6 +16,11 @@ import optax
 import tqdm_loggable.auto as tqdm
 import wandb
 
+from pathlib import Path
+root_dir = ((Path(__file__).parent.parent)/"src").resolve()
+import sys
+sys.path.insert(0, str(root_dir))
+
 import openpi.models.model as _model
 import openpi.shared.array_typing as at
 import openpi.shared.nnx_utils as nnx_utils
@@ -235,9 +240,22 @@ def train_step(
 
 def main(config: _config.TrainConfig):
     import os
+    from pathlib import Path
+    
     os.environ["WANDB_MODE"] = "offline"
     init_logging()
     logging.info(f"Running on: {platform.node()}")
+
+    # Ensure HuggingFace datasets cache directory exists to avoid race conditions
+    # when multiple processes try to create it simultaneously
+    hf_cache_dir = Path("/storages/hld_data/huggingface/datasets")
+    try:
+        if hf_cache_dir.exists() and not hf_cache_dir.is_dir():
+            # If it exists as a file, remove it
+            hf_cache_dir.unlink()
+        hf_cache_dir.mkdir(parents=True, exist_ok=True)
+    except (OSError, PermissionError) as e:
+        logging.warning(f"Could not ensure HF cache directory exists: {e}")
 
     if config.batch_size % jax.device_count() != 0:
         raise ValueError(

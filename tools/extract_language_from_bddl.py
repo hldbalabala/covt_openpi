@@ -3,7 +3,7 @@
 Extract language instructions from BDDL files and generate a JSON mapping.
 
 This script reads all .bddl files containing "language" in their filename
-from the libero_goal directory, extracts the (:language) value from each file,
+from the libero_object directory, extracts the (:language) value from each file,
 and creates a JSON file mapping language text to the task name (filename prefix
 before "_language").
 """
@@ -50,10 +50,10 @@ def extract_task_name_from_filename(filename):
 
 def main():
     # Directory containing BDDL files
-    bddl_dir = Path('/home/ubuntu/Desktop/hld/openpi/third_party/LIBERO-plus/libero/libero/bddl_files/libero_goal')
+    bddl_dir = Path('/storages/hld_data/covt_vla/openpi_libero_plus/third_party/LIBERO-plus/libero/libero/bddl_files/libero_object')
     
     # Output JSON file
-    output_file = Path('/home/ubuntu/Desktop/hld/openpi/libero_goal_language_mapping.json')
+    output_file = Path('/storages/hld_data/covt_vla/openpi_libero_plus/tools/libero_object_language_mapping.json')
     
     # Dictionary to store language -> task_name mapping
     language_mapping = {}

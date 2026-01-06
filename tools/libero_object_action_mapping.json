@@ -1,0 +1,12 @@
+{
+  "pick up the alphabet soup and place it in the basket": "pick the alphabet soup<alphabet soup>; place in the basket<basket>",
+  "pick up the bbq sauce and place it in the basket": "pick the bbq sauce<bbq sauce>; place in the basket<basket>",
+  "pick up the butter and place it in the basket": "pick the butter<butter>; place in the basket<basket>",
+  "pick up the chocolate pudding and place it in the basket": "pick the chocolate pudding<chocolate pudding>; place in the basket<basket>",
+  "pick up the cream cheese and place it in the basket": "pick the cream cheese<cream cheese>; place in the basket<basket>",
+  "pick up the ketchup and place it in the basket": "pick the ketchup<ketchup>; place in the basket<basket>",
+  "pick up the milk and place it in the basket": "pick the milk<milk>; place in the basket<basket>",
+  "pick up the orange juice and place it in the basket": "pick the orange juice<orange juice>; place in the basket<basket>",
+  "pick up the salad dressing and place it in the basket": "pick the salad dressing<salad dressing>; place in the basket<basket>",
+  "pick up the tomato sauce and place it in the basket": "pick the tomato sauce<tomato sauce>; place in the basket<basket>"
+}

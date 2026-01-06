@@ -814,14 +814,14 @@ _CONFIGS = [
         # model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False,paligemma_variant="gemma_2b_lora"),
         model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
         data=LeRobotLiberoDataConfig(
-            repo_id="libero_replay_obj",
+            repo_id="libero_object_pi_replay",
             assets=AssetsConfig(
-                assets_dir="/home/ubuntu/Desktop/hld/openpi/checkpoints/155000/assets",
-                asset_id="libero_plus_lerobot",
+                assets_dir="/storages/hld_data/covt_vla/openpi_libero_plus/assets/pi05_libero_plus",
+                asset_id="libero_object_pi_replay",
             ),
             base_config=DataConfig(prompt_from_task=True),
         ),
-        batch_size=8,
+        batch_size=32,
         lr_schedule=_optimizer.CosineDecaySchedule(
             warmup_steps=10_000,
             peak_lr=5e-5,
@@ -832,7 +832,7 @@ _CONFIGS = [
         ema_decay=0.999,
         #weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi05_libero/params"),
         #weight_loader=weight_loaders.CheckpointWeightLoader("/home/ubuntu/Desktop/hld/openpi/checkpoints/libero_plus_95000/95000/params"),
-        weight_loader=weight_loaders.CheckpointWeightLoader("/home/ubuntu/Desktop/hld/openpi/checkpoints/155000/params"),
+        weight_loader=weight_loaders.CheckpointWeightLoader("/storages/hld_data/data/openpi_data/pi05_libero/params"),
         #weight_loader=weight_loaders.CheckpointWeightLoader("/home/ubuntu/Desktop/hld/openpi/checkpoints/replay_move/165000/params"),
         #checkpoint_base_dir='/home/ubuntu/Desktop/hld/openpi/checkpoints/libero_plus_95000/95000/params',
         num_train_steps=500_0000,
